@@ -405,5 +405,6 @@ class OBS_Diff_Structured_Joint_Attn(object):
         if DEBUG:
             self.inp1 = None
             self.out1 = None
-        self.H = None
+        self.H_to_out = None
+        self.H_to_add_out = None
         torch.cuda.empty_cache()

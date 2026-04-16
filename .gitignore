@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+*~
+.DS_Store
+
+# Virtual environments
+venv/
+env/
+conda/
+.venv/
+
+# Large model and data checkpoints
+pruned_model*/
+data/
+outputs/
+out/
+eval_output/
+activation_analysis/
+activation_energy_plots/
+analysis_modulation_results/
+analysis_prompt_activation_results/
+analysis_prompt_activations/
+experiment_remove_text_modulation/
+timestep_analysis/
+*.log
+*.pth
+*.pt
+*.bin
+*.out
+*.err
