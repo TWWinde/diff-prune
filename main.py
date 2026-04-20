@@ -79,7 +79,45 @@ python main.py \
     --save_model /home/dh2121/code/diff-prune/pruned_model_wanda
 
 
-  
+  # ----- Using a local prompt-image dataset (metadata.csv + images/) -----
+  # The `--dataset` arg accepts either the preset name "gcc3m" or a path to a
+  # directory that contains `metadata.csv` with at least a `prompt` column,
+  # e.g. /home/dh2121/code/diff-fintune-prune/data/generated_dataset_auto
+  python /home/dh2121/code/diff-prune/main.py \
+    --prune_method wanda_structured \
+    --sparsity_ratio 0.25 \
+    --sparsity_type structured \
+    --timestep_weight_strategy log_decrease \
+    --minlayer 1 \
+    --maxlayer 23 \
+    --dataset /home/dh2121/code/diff-fintune-prune/data/generated_dataset_auto \
+    --num_samples 128 \
+    --batch_size 4 \
+    --num_inference_steps 28 \
+    --num_pruned_groups 4 \
+    --demo_evaluate \
+    --demo_dir WANDA_structured_local_dataset.png \
+    --save_model /home/dh2121/code/diff-prune/pruned_model_wanda_structured
+
+
+  # ----- Scope switch: only attention / only MLP / all (default) -----
+  # Attention only (structured, Wanda):
+  python /home/dh2121/code/diff-prune/main.py \
+    --prune_method wanda_structured \
+    --sparsity_ratio 0.25 --sparsity_type structured \
+    --prune_scope attention \
+    --dataset /home/dh2121/code/diff-fintune-prune/data/generated_dataset_auto \
+    --num_samples 128 --batch_size 4 --num_inference_steps 28 \
+    --save_model /home/dh2121/code/diff-prune/pruned_wanda_structured_attn
+
+  # MLP only (unstructured, Wanda):
+  python /home/dh2121/code/diff-prune/main.py \
+    --prune_method wanda \
+    --sparsity_ratio 0.5 --sparsity_type unstructured \
+    --prune_scope mlp \
+    --dataset /home/dh2121/code/diff-fintune-prune/data/generated_dataset_auto \
+    --num_samples 128 --batch_size 4 --num_inference_steps 28 \
+    --save_model /home/dh2121/code/diff-prune/pruned_wanda_mlp
 """
 def main():
     parser = argparse.ArgumentParser()
@@ -116,6 +154,44 @@ def main():
     parser.add_argument("--guidance_scale", type=float, default=7.0, help="Guidance scale")
     parser.add_argument("--no_compensate", action="store_true", help="Skip error compensation in OBS-Diff")
     parser.add_argument("--percdamp", type=float, default=0.01, help="Hessian dampening factor")
+    parser.add_argument(
+        "--prune_scope",
+        type=str,
+        default="all",
+        choices=["all", "attention", "mlp"],
+        help=(
+            "Which sub-modules to prune inside each MMDiT block. "
+            "`all` (default) = attention + MLP; "
+            "`attention` = only attn.{to_q,to_k,to_v,to_out.0,add_{q,k,v}_proj,to_add_out}; "
+            "`mlp` = only ff(.net.2/0.proj) and ff_context(.net.2/0.proj)."
+        ),
+    )
+
+    # ----- GRAIL: post-hoc linear-reconstruction compensation (optional) ----- #
+    # arXiv:2602.23795. When enabled, a separate Gram accumulator is attached
+    # to each consumer layer during calibration, and after the selector picks
+    # pruned_idx we absorb B = G[:,K] (G[K,K]+αI)^(-1) into the consumer weight
+    # so the compressed layer best reconstructs the original output. Selector-
+    # agnostic and training-free; only applies to structured methods here.
+    parser.add_argument(
+        "--use_grail",
+        action="store_true",
+        help=(
+            "Enable GRAIL post-hoc compensation on top of the chosen structured "
+            "pruning method (wanda_structured / OBS_Diff_Structured). "
+            "Default: off. Has zero effect on unstructured / N:M paths."
+        ),
+    )
+    parser.add_argument(
+        "--grail_alpha",
+        type=float,
+        default=1e-4,
+        help=(
+            "Ridge coefficient for GRAIL's closed-form B solve. "
+            "Scaled by mean(diag(G_PP)) inside the solver, so values around "
+            "1e-4 ~ 1e-2 are typically safe."
+        ),
+    )
 
     args = parser.parse_args()
     if getattr(args, "wanda_owl_gate", False):
@@ -185,28 +261,45 @@ def main():
     print(f"use device {device}")
 
    
-    target_modules = [
-            "ff.net.2",
-            "ff_context.net.2",
-            "ff_context.net.0.proj",
-            "ff.net.0.proj",
-            "attn.to_q",
-            "attn.to_k",
-            "attn.to_v",
-            "attn.to_out.0",
-            "attn.add_k_proj",
-            "attn.add_q_proj",
-            "attn.add_v_proj",
-            "attn.to_add_out",
-        ]
+    # Unstructured / N:M full set — attention + MLP for both image/text streams.
+    ATTENTION_MODULES_UNSTRUCTURED = [
+        "attn.to_q",
+        "attn.to_k",
+        "attn.to_v",
+        "attn.to_out.0",
+        "attn.add_k_proj",
+        "attn.add_q_proj",
+        "attn.add_v_proj",
+        "attn.to_add_out",
+    ]
+    MLP_MODULES_UNSTRUCTURED = [
+        "ff.net.2",
+        "ff_context.net.2",
+        "ff_context.net.0.proj",
+        "ff.net.0.proj",
+    ]
+
+    # For structured pruning we only score the "down-projection" on each branch
+    # (attn.to_out.0 drives the joint Q/K/V head removal; ff.net.2 / ff_context.net.2
+    # drive FFN hidden-dim removal together with their paired up-projections).
+    ATTENTION_MODULES_STRUCTURED = ["attn.to_out.0"]
+    MLP_MODULES_STRUCTURED = ["ff.net.2", "ff_context.net.2"]
 
     if args.sparsity_type == "structured":
+        attn_modules = ATTENTION_MODULES_STRUCTURED
+        mlp_modules = MLP_MODULES_STRUCTURED
+    else:
+        attn_modules = ATTENTION_MODULES_UNSTRUCTURED
+        mlp_modules = MLP_MODULES_UNSTRUCTURED
 
-        target_modules = [
-            "ff.net.2",
-            "ff_context.net.2",
-            "attn.to_out.0"
-        ]
+    if args.prune_scope == "attention":
+        target_modules = list(attn_modules)
+    elif args.prune_scope == "mlp":
+        target_modules = list(mlp_modules)
+    else:  # "all"
+        target_modules = list(attn_modules) + list(mlp_modules)
+
+    print(f"[prune_scope={args.prune_scope}] target_modules = {target_modules}")
 
     structured_before = None
     if (
@@ -309,7 +402,38 @@ def main():
         sparsity_ratio = check_sparsity(pipe.transformer, target_modules)
         print(f"sparsity sanity check {sparsity_ratio:.4f}")
     if args.sparsity_type == "structured":
-        check_size(pipe.transformer, target_modules, before_stats=structured_before)
+        size_report = check_size(pipe.transformer, target_modules, before_stats=structured_before)
+
+        # Compare the *requested* sparsity against the *achieved* (real) sparsity
+        # after physical channel/head removal via torch_pruning.
+        if isinstance(args.sparsity_ratio, list):
+            target_display = (
+                f"list(mean={sum(args.sparsity_ratio)/max(len(args.sparsity_ratio),1):.4f}, "
+                f"min={min(args.sparsity_ratio):.4f}, max={max(args.sparsity_ratio):.4f})"
+            )
+            target_numeric = sum(args.sparsity_ratio) / max(len(args.sparsity_ratio), 1)
+        else:
+            target_display = f"{args.sparsity_ratio:.4f}"
+            target_numeric = float(args.sparsity_ratio)
+
+        full_rs = size_report["full_transformer"]["real_sparsity"]
+        sub_rs = size_report["target_subset"]["real_sparsity"]
+
+        print("\n" + "=" * 62)
+        print(" Structured pruning sanity check (requested vs. real sparsity)")
+        print("=" * 62)
+        print(f"  Requested sparsity           : {target_display}")
+        if full_rs is not None:
+            print(
+                f"  Real sparsity (full DiT)     : {full_rs*100:6.2f}%  "
+                f"(gap vs request: {(full_rs - target_numeric)*100:+.2f} pp)"
+            )
+        if sub_rs is not None:
+            print(
+                f"  Real sparsity (target subset): {sub_rs*100:6.2f}%  "
+                f"(gap vs request: {(sub_rs - target_numeric)*100:+.2f} pp)"
+            )
+        print("=" * 62)
    
     if args.demo_evaluate:
         height = 1024

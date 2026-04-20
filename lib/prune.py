@@ -5,6 +5,11 @@ import torch.nn as nn
 from .OBS_Diff import OBS_Diff 
 from .OBS_Diff_Structured import OBS_Diff_Structured, OBS_Diff_Structured_Joint_Attn
 from .wanda import Wanda, Wanda_Structured, Wanda_Structured_Joint_Attn
+from .grail import (
+    GRAILBinding,
+    build_grail_binding_for_target,
+    register_grail_hooks,
+)
 from collections import defaultdict
 from .dataloader import get_loaders 
 from collections import OrderedDict
@@ -238,9 +243,69 @@ def check_size(transformer_model, target_names, before_stats=None):
         for name, sparsity in individual_sparsities.items():
             print(f"{name:<50s} | {individual_sparsities_structured[name]} {individual_sparsities_bias[name]}")
 
+    # -------- Final structured-pruning summary (real sparsity) -------- #
+    full_before = before_stats["total_transformer_params"] if before_stats else None
+    full_after = after_stats["total_transformer_params"]
+    sub_before = before_stats["total_target_params"] if before_stats else None
+    sub_after = after_stats["total_target_params"]
+
+    full_real_sparsity = (
+        (full_before - full_after) / full_before if full_before else 0.0
+    )
+    sub_real_sparsity = (
+        (sub_before - sub_after) / sub_before if sub_before else 0.0
+    )
+
+    print("\n" + "#" * 62)
+    print("#  Structured Pruning — Final Summary / 结构化剪枝最终摘要")
+    print("#" * 62)
+    if before_stats is not None:
+        print(
+            f"  Full DiT         : "
+            f"{full_before:>14,} -> {full_after:>14,} "
+            f"| removed {full_before - full_after:>12,} "
+            f"| real sparsity = {full_real_sparsity*100:6.2f}%"
+        )
+        print(
+            f"  Target+dep layers: "
+            f"{sub_before:>14,} -> {sub_after:>14,} "
+            f"| removed {sub_before - sub_after:>12,} "
+            f"| real sparsity = {sub_real_sparsity*100:6.2f}%"
+        )
+    else:
+        print(f"  Full DiT (current)          : {full_after:>14,}")
+        print(f"  Target+dep layers (current) : {sub_after:>14,}")
+        print("  (before snapshot missing; real sparsity not available)")
+    print("#" * 62)
+
     print("\n" + "="*50)
     print("Calculation finished.")
     print("="*50)
+
+    return {
+        "before_stats": before_stats,
+        "after_stats": after_stats,
+        "full_transformer": {
+            "before": full_before,
+            "after": full_after,
+            "removed": (full_before - full_after) if full_before is not None else None,
+            "real_sparsity": full_real_sparsity if full_before is not None else None,
+        },
+        "target_subset": {
+            "before": sub_before,
+            "after": sub_after,
+            "removed": (sub_before - sub_after) if sub_before is not None else None,
+            "real_sparsity": sub_real_sparsity if sub_before is not None else None,
+        },
+        "per_module_shapes": {
+            name: {
+                "weight_shape": tuple(individual_sparsities_structured[name]),
+                "bias_shape": tuple(individual_sparsities_bias[name]),
+                "weight_zero_pct": individual_sparsities[name],
+            }
+            for name in individual_sparsities
+        },
+    }
 
 
 def group_modules_with_parallelism(target_pruned_modules, num_groups):
@@ -908,12 +973,18 @@ def prune_OBS_Diff_Structured(args, pipe, target_modules, dev, timestep_weight=N
         print(f"Group {g_idx + 1}: {[(block_idx, name) for block_idx, name in group]}")
 
 
+    use_grail = bool(getattr(args, "use_grail", False))
+    grail_alpha = float(getattr(args, "grail_alpha", 1e-3))
+    if use_grail:
+        print(f"[GRAIL] Post-hoc compensation enabled (alpha={grail_alpha:.2e}).")
+
     # Process each group
     for g_idx, group_modules in enumerate(modules_groups):
         print(f"\nProcessing group {g_idx + 1}/{len(modules_groups)}...")
         
         # Initialize pruner and hooks for this group
         pruner_dict = {}
+        grail_dict = {}  # (block_idx, module_name) -> GRAILBinding; empty when use_grail=False
         hooks = []
         for block_idx, module_name in group_modules:
             block = blocks[block_idx]
@@ -931,6 +1002,25 @@ def prune_OBS_Diff_Structured(args, pipe, target_modules, dev, timestep_weight=N
                 hook_fn2 = create_hook_fn_Joint_Attn(block_idx, "attn.to_add_out", pruner_dict, timestep_weight)
                 hooks.append(module.register_forward_hook(hook_fn))
                 hooks.append(module_2.register_forward_hook(hook_fn2))
+
+            # -------- GRAIL: create per-target binding + dedicated hooks -------- #
+            if use_grail:
+                binding = build_grail_binding_for_target(
+                    block,
+                    module_name,
+                    label_prefix=f"block{block_idx:02d}.",
+                )
+                grail_dict[(block_idx, module_name)] = binding
+                from .grail import GRAILHookSpec
+                specs = [
+                    GRAILHookSpec(module=comp.layer, compensator=comp)
+                    for comp in binding.consumer_compensators
+                ]
+                hooks.extend(register_grail_hooks(
+                    specs,
+                    timestep_weight,
+                    step_getter=lambda: step_info["current"],
+                ))
         
         # Run prompts in dataloader to collect activations
         print(f"Running diffusion for group {g_idx + 1} to collect activations...")
@@ -973,6 +1063,16 @@ def prune_OBS_Diff_Structured(args, pipe, target_modules, dev, timestep_weight=N
                     sparsity=sparsity,
                     percdamp=args.percdamp
                 )
+
+            # -------- GRAIL: absorb B into consumer weights BEFORE tp -------- #
+            if use_grail and (block_idx, module_name) in grail_dict:
+                pruned_idx = idx_1 if module_name == "attn.to_out.0" else idx
+                pruned_idx_list = (
+                    pruned_idx.tolist() if isinstance(pruned_idx, torch.Tensor) else list(pruned_idx)
+                )
+                grail_dict[(block_idx, module_name)].apply(pruned_idx_list, alpha=grail_alpha)
+                grail_dict[(block_idx, module_name)].free()
+
             pruner_dict[(block_idx, module_name)].free()
             
             target_layer = get_module_by_name(blocks[block_idx], module_name)
@@ -1048,10 +1148,16 @@ def prune_wanda_structured(args, pipe, target_modules, dev, timestep_weight=None
     for g_idx, group in enumerate(modules_groups):
         print(f"Group {g_idx + 1}: {[(block_idx, name) for block_idx, name in group]}")
 
+    use_grail = bool(getattr(args, "use_grail", False))
+    grail_alpha = float(getattr(args, "grail_alpha", 1e-3))
+    if use_grail:
+        print(f"[GRAIL] Post-hoc compensation enabled (alpha={grail_alpha:.2e}).")
+
     for g_idx, group_modules in enumerate(modules_groups):
         print(f"\nProcessing group {g_idx + 1}/{len(modules_groups)}...")
         
         pruner_dict = {}
+        grail_dict = {}  # (block_idx, module_name) -> GRAILBinding; empty when use_grail=False
         hooks = []
         
         for block_idx in set([g[0] for g in group_modules]):
@@ -1065,6 +1171,7 @@ def prune_wanda_structured(args, pipe, target_modules, dev, timestep_weight=None
         for block_idx, module_name in group_modules:
             block = blocks[block_idx]
             all_module_dict = find_layers(block)
+            module = all_module_dict[module_name]
             if module_name == 'attn.to_out.0':
                 module_2 = get_module_by_name(blocks[block_idx], "attn.to_add_out")
                 pruner_dict[(block_idx, module_name)] = Wanda_Structured_Joint_Attn(module, module_2, block_idx, args)
@@ -1076,6 +1183,27 @@ def prune_wanda_structured(args, pipe, target_modules, dev, timestep_weight=None
                 pruner_dict[(block_idx, module_name)] = Wanda_Structured(module, block_idx, args)
                 hook_fn = create_hook_fn(block_idx, module_name, pruner_dict, timestep_weight)
                 hooks.append(module.register_forward_hook(hook_fn))
+
+            # -------- GRAIL: create per-target binding + dedicated hooks -------- #
+            if use_grail:
+                binding = build_grail_binding_for_target(
+                    block,
+                    module_name,
+                    label_prefix=f"block{block_idx:02d}.",
+                )
+                grail_dict[(block_idx, module_name)] = binding
+                # Attach one hook per consumer so Gram is accumulated on each
+                # layer's raw input, per diffusion timestep.
+                from .grail import GRAILHookSpec  # local import to keep top clean
+                specs = [
+                    GRAILHookSpec(module=comp.layer, compensator=comp)
+                    for comp in binding.consumer_compensators
+                ]
+                hooks.extend(register_grail_hooks(
+                    specs,
+                    timestep_weight,
+                    step_getter=lambda: step_info["current"],
+                ))
         
         print(f"Running diffusion for group {g_idx + 1} to collect activations for Wanda...")
         batch_size = args.batch_size
@@ -1113,6 +1241,16 @@ def prune_wanda_structured(args, pipe, target_modules, dev, timestep_weight=None
                     sparsity=sparsity,
                     percdamp=args.percdamp
                 )
+
+            # -------- GRAIL: absorb B into consumer weights BEFORE tp -------- #
+            if use_grail and (block_idx, module_name) in grail_dict:
+                pruned_idx = idx_1 if module_name == "attn.to_out.0" else idx
+                pruned_idx_list = (
+                    pruned_idx.tolist() if isinstance(pruned_idx, torch.Tensor) else list(pruned_idx)
+                )
+                grail_dict[(block_idx, module_name)].apply(pruned_idx_list, alpha=grail_alpha)
+                grail_dict[(block_idx, module_name)].free()
+
             pruner_dict[(block_idx, module_name)].free()
             
             target_layer = get_module_by_name(blocks[block_idx], module_name)
