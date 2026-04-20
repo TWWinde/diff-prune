@@ -63,10 +63,9 @@ python main.py \
   --demo_dir eval_output.png
 
 
-  python main.py \
-    --model_path /gpfs/data/fs72923/tang/projects/model/sd3_medium \
+  python /home/dh2121/code/diff-prune/main.py \
     --prune_method wanda \
-    --sparsity_ratio 0.20 \
+    --sparsity_ratio 0.50 \
     --sparsity_type unstructured \
     --timestep_weight_strategy log_decrease \
     --minlayer 1 \
@@ -75,15 +74,16 @@ python main.py \
     --num_samples 50 \
     --batch_size 4 \
     --demo_evaluate \
-    --demo_dir WANDA_testing_inference.png \
-    --save_model /gpfs/data/fs72923/tang/projects/OBS-Diff/pruned_model_wanda
+    --demo_dir WANDA_gate_testing_inference.png \
+    --use_gate \
+    --save_model /home/dh2121/code/diff-prune/pruned_model_wanda
 
 
   
 """
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model_path', type=str, default="/gpfs/data/fs72923/tang/projects/model/sd3_medium", help='text-to-image model, e.g. SD3')
+    parser.add_argument('--model_path', type=str, default="/home/dh2121/.cache/huggingface/hub/models--stabilityai--stable-diffusion-3-medium-diffusers/snapshots/ea42f8cef0f178587cf766dc8129abd379c90671", help='text-to-image model, e.g. SD3')
     parser.add_argument('--seed', type=int, default=0, help='Seed for sampling the calibration data.')
     parser.add_argument('--sparsity_ratio', type=float, default=0, help='Sparsity level for the main/image stream.')
     parser.add_argument('--text_sparsity_ratio', type=float, default=None, help='Specific sparsity level for the text stream (ff_context). If None, falls back to sparsity_ratio.')
